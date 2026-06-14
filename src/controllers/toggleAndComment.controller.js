@@ -14,19 +14,21 @@ async function toggleLike(req, res, next) {
       return res.status(404).json({ message: "Post not found" });
     }
 
-    const alreadyLiked = post.likes.includes(userId);
+    const alreadyLiked = post.likes.some((likeId) => likeId.toString() === userId);
 
     if (alreadyLiked) {
       post.likes.pull(userId);
+      post.likesCount = Math.max(0, (post.likesCount || 0) - 1);
     } else {
       post.likes.push(userId);
+      post.likesCount = (post.likesCount || 0) + 1;
     }
 
     await post.save();
 
     res.json({
       message: "Like updated",
-      likesCount: post.likes.length,
+      likesCount: post.likesCount,
     });
   } catch (error) {
     next(error);
@@ -172,7 +174,11 @@ async function getCommentByPostId(req, res, next) {
     if (!mongoose.Types.ObjectId.isValid(postId)) {
       return res.status(400).json({ message: "Invalid Post ID format" });
     }
-    const post = await postModel.findById(postId);
+    const post = await postModel
+      .findById(postId)
+      .select("comments")
+      .populate("comments.user", "username")
+      .lean();
 
     if (!post) {
       return res.status(404).json({ message: "Post not found" });

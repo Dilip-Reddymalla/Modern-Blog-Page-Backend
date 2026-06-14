@@ -8,14 +8,16 @@ const userSchema = new mongoose.Schema(
         unique: true,
         trim: true,
         minlength: 3,
-        maxlength: 30
+        maxlength: 30,
+        index: true,
     },
 
     email: {
         type: String,
         required: true,
         unique: true,
-        lowercase: true
+        lowercase: true,
+        index: true,
     },
 
     password: {
@@ -32,19 +34,24 @@ const userSchema = new mongoose.Schema(
     role: {
         type: String,
         enum: ["user", "admin", "owner"],
-        default: "user"
+        default: "user",
+        index: true,
     },
 
     status: {
         type: String,
         enum: ["active", "banned"],
-        default: "active"
+        default: "active",
+        index: true,
     }
 
 },
 {
     timestamps: true
 });
+
+// Compound index for role and status queries
+userSchema.index({ role: 1, status: 1 });
 
 const userModel = mongoose.model("user", userSchema);
 

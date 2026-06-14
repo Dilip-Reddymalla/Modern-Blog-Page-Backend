@@ -2,6 +2,29 @@ const userModel = require("../models/user.model");
 const jwt = require("jsonwebtoken");
 const bcrypt = require("bcryptjs");
 
+// Helper function to generate tokens
+function generateTokens(user) {
+  const accessToken = jwt.sign(
+    {
+      id: user._id,
+      role: user.role,
+      status: user.status,
+    },
+    process.env.JWT_SECRET,
+    { expiresIn: "15m" }, // 15 minutes
+  );
+
+  const refreshToken = jwt.sign(
+    {
+      id: user._id,
+    },
+    process.env.JWT_REFRESH_SECRET || process.env.JWT_SECRET,
+    { expiresIn: "7d" }, // 7 days
+  );
+
+  return { accessToken, refreshToken };
+}
+
 async function registerUser(req, res, next) {
   try {
     const { username, email, password, bio = " ", role = "user" } = req.body;
@@ -26,21 +49,20 @@ async function registerUser(req, res, next) {
       role,
     });
 
-    const token = jwt.sign(
-      {
-        id: user._id,
-        role: user.role,
-        status: user.status,
-      },
-      process.env.JWT_SECRET,
-      { expiresIn: "1d" },
-    );
+    const { accessToken, refreshToken } = generateTokens(user);
 
-    res.cookie("token", token, {
+    res.cookie("accessToken", accessToken, {
       httpOnly: true,
       secure: true,
       sameSite: "none",
-      maxAge: 1 * 24 * 60 * 60 * 1000, // 1 days
+      maxAge: 15 * 60 * 1000, // 15 minutes
+    });
+
+    res.cookie("refreshToken", refreshToken, {
+      httpOnly: true,
+      secure: true,
+      sameSite: "none",
+      maxAge: 7 * 24 * 60 * 60 * 1000, // 7 days
     });
 
     res.status(201).json({
@@ -73,26 +95,25 @@ async function loginUser(req, res, next) {
       });
     }
 
-    const token = jwt.sign(
-      {
-        id: user._id,
-        role: user.role,
-        status: user.status,
-      },
-      process.env.JWT_SECRET,
-      { expiresIn: "1d" },
-    );
+    const { accessToken, refreshToken } = generateTokens(user);
 
-    res.cookie("token", token, {
+    res.cookie("accessToken", accessToken, {
       httpOnly: true,
       secure: true,
       sameSite: "none",
-      maxAge: 1 * 24 * 60 * 60 * 1000, // 1d
+      maxAge: 15 * 60 * 1000, // 15 minutes
+    });
+
+    res.cookie("refreshToken", refreshToken, {
+      httpOnly: true,
+      secure: true,
+      sameSite: "none",
+      maxAge: 7 * 24 * 60 * 60 * 1000, // 7 days
     });
 
     res.status(200).json({
       message: "User logged in Succesfully",
-      token: token,
+      accessToken: accessToken,
       user: {
         id: user._id,
         username: user.username,
@@ -100,6 +121,76 @@ async function loginUser(req, res, next) {
         role: user.role,
         status: user.status,
       },
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function refreshTokenHandler(req, res, next) {
+  try {
+    const refreshToken = req.cookies.refreshToken;
+
+    if (!refreshToken) {
+      return res.status(401).json({
+        message: "Refresh token missing",
+      });
+    }
+
+    const decoded = jwt.verify(
+      refreshToken,
+      process.env.JWT_REFRESH_SECRET || process.env.JWT_SECRET,
+    );
+
+    const user = await userModel.findById(decoded.id);
+
+    if (!user) {
+      return res.status(401).json({
+        message: "User not found",
+      });
+    }
+
+    const { accessToken: newAccessToken, refreshToken: newRefreshToken } =
+      generateTokens(user);
+
+    res.cookie("accessToken", newAccessToken, {
+      httpOnly: true,
+      secure: true,
+      sameSite: "none",
+      maxAge: 15 * 60 * 1000, // 15 minutes
+    });
+
+    res.cookie("refreshToken", newRefreshToken, {
+      httpOnly: true,
+      secure: true,
+      sameSite: "none",
+      maxAge: 7 * 24 * 60 * 60 * 1000, // 7 days
+    });
+
+    res.status(200).json({
+      message: "Tokens refreshed successfully",
+      accessToken: newAccessToken,
+    });
+  } catch (error) {
+    // Clear expired cookies
+    res.clearCookie("accessToken");
+    res.clearCookie("refreshToken");
+
+    return res.status(401).json({
+      message: "Invalid or expired refresh token",
+    });
+  }
+}
+
+async function logoutUser(req, res, next) {
+  try {
+    // Clear all auth cookies
+    res.clearCookie("accessToken");
+    res.clearCookie("refreshToken");
+    res.clearCookie("token"); // Clear old token if exists
+
+    res.status(200).json({
+      message: "User logged out successfully",
     });
   } catch (error) {
     next(error);
@@ -175,6 +266,8 @@ async function removeAdmin(req, res, next) {
 module.exports = {
   registerUser,
   loginUser,
+  refreshTokenHandler,
+  logoutUser,
   getAllUsers,
   makeAdmin,
   removeAdmin,

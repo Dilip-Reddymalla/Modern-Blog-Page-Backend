@@ -1,46 +1,38 @@
 const postModel = require("../models/post.model");
 const mongoose = require("mongoose");
+
+// GET /api/get?page=&limit=&sort=
 async function getAllPosts(req, res, next) {
   try {
     const page = parseInt(req.query.page) || 1;
-    const limit = parseInt(req.query.limit) || 10;
+    const limit = Math.min(parseInt(req.query.limit) || 10, 50);
     const skip = (page - 1) * limit;
-    const sortParams = {};
 
-    if (req.query.sort === "popular") {
-       sortParams.likes = -1; // We can't sort nicely by array length in standard mongoose without aggregation, but let's assume popular might be a different metric or we sort by createdAt if likes fail. A better way for popular is aggregating, but we'll stick to basic sort for now, maybe createdAt. Let's do createdAt as default, and if popular, we'll try sorting by a likesCount if it existed.
-       // Actually, sorting by an array's length natively in a simple `find()` isn't possible in MongoDB. Let's sort by createdAt for now to keep it from breaking, or if it has to be popular, we should use aggregation.
-       // Since the user asked for simple, let's just stick to the newest by default, or if popular, we can ignore for now or add a comment.
-       // Let's implement $size sort if possible? No. Let's stick to standard createdAt.
-       sortParams.createdAt = -1; 
-    } else {
-       sortParams.createdAt = -1;
-    }
+    const sortBy = req.query.sort === "popular" ? { likesCount: -1, createdAt: -1 } : { createdAt: -1 };
 
-    const posts = await postModel
-      .find({
-        status: "published",
-        approvalStatus: "approved",
-      })
-      .populate("author", "username ")
-      .populate("likes", "username ")
-      .populate("comments.user", "username")
-      .sort(sortParams)
-      .skip(skip)
-      .limit(limit);
+    const match = { status: "published", approvalStatus: "approved" };
 
-    const totalPosts = await postModel.countDocuments({
-        status: "published",
-        approvalStatus: "approved",
-    });
+    const pipeline = [
+      { $match: match },
+      { $sort: sortBy },
+      { $facet: {
+          data: [
+            { $skip: skip },
+            { $limit: limit },
+            { $lookup: { from: "users", localField: "author", foreignField: "_id", as: "author" } },
+            { $unwind: { path: "$author", preserveNullAndEmptyArrays: true } },
+            { $addFields: { commentsCount: { $size: { $ifNull: ["$comments", []] } } } },
+            { $project: { title: 1, slug:1, coverImage:1, "author._id":1, "author.username":1, likesCount:1, commentsCount:1, tags:1, createdAt:1 } }
+          ],
+          totalCount: [{ $count: "count" }]
+      } },
+    ];
 
-    res.status(200).json({
-      count: posts.length,
-      totalPosts,
-      totalPages: Math.ceil(totalPosts / limit),
-      currentPage: page,
-      posts: posts,
-    });
+    const result = await postModel.aggregate(pipeline).allowDiskUse(true);
+    const posts = (result[0] && result[0].data) || [];
+    const totalPosts = (result[0] && result[0].totalCount[0] && result[0].totalCount[0].count) || 0;
+
+    res.status(200).json({ count: posts.length, totalPosts, totalPages: Math.ceil(totalPosts/limit), currentPage: page, posts });
   } catch (error) {
     next(error);
   }
@@ -48,16 +40,8 @@ async function getAllPosts(req, res, next) {
 
 async function pendingAprovalPosts(req, res, next) {
   try {
-    const posts = await postModel
-      .find({
-        status: "published",
-        approvalStatus: "pending",
-      })
-      .sort({ createdAt: -1 });
-    res.status(200).json({
-      count: posts.length,
-      posts: posts,
-    });
+    const posts = await postModel.find({ status: "published", approvalStatus: "pending" }).sort({ createdAt: -1 }).lean();
+    res.status(200).json({ count: posts.length, posts });
   } catch (error) {
     next(error);
   }
@@ -65,35 +49,40 @@ async function pendingAprovalPosts(req, res, next) {
 
 async function postBySlug(req, res, next) {
   try {
-    const post = await postModel.findOne({ slug: req.params.slug })
-      .populate("author", "username ")
-      .populate("likes", "username ")
-      .populate("comments.user", "username");
+    const currentUserId = req.user?.id || null;
 
-    if (!post) {
-        return res.status(404).json({ message: "Post not found" });
-    }
+    const post = await postModel
+      .findOne({ slug: req.params.slug })
+      .select("title slug content coverImage tags likes likesCount comments createdAt author")
+      .populate("author", "username")
+      .populate("comments.user", "username")
+      .lean();
+
+    if (!post) return res.status(404).json({ message: "Post not found" });
+
+    const userLiked = currentUserId
+      ? (post.likes || []).some((likeId) => likeId.toString() === currentUserId)
+      : false;
+
+    const { likes, ...postData } = post;
+
     res.json({
       message: "Post fetched",
-      post,
+      post: {
+        ...postData,
+        userLiked,
+      },
     });
   } catch (error) {
     next(error);
   }
 }
 
-async function postByTag(req, res, next){
-  try{
-    const posts = await postModel.find({
-      status:"published",
-      approvalStatus: "approved",
-      tags: { $in: [req.params.tag] }
-    })
-    res.status(200).json({
-      message:"Fetched posts with the tag",
-      posts,
-    })
-  }catch(error){
+async function postByTag(req, res, next) {
+  try {
+    const posts = await postModel.find({ status: "published", approvalStatus: "approved", tags: { $in: [req.params.tag] } }).select("title slug tags createdAt").limit(50).lean();
+    res.status(200).json({ message: "Fetched posts with the tag", posts });
+  } catch (error) {
     next(error);
   }
 }
@@ -101,26 +90,29 @@ async function postByTag(req, res, next){
 async function searchPosts(req, res, next) {
   try {
     const { query } = req.query;
+    if (!query) return res.status(400).json({ message: "Search query is required" });
 
-    if (!query) {
-      return res.status(400).json({ message: "Search query is required" });
+    // Try text search first (requires text index). Fallback to regex if aggregation fails.
+    const match = { status: "published", approvalStatus: "approved", $text: { $search: query } };
+    const pipeline = [
+      { $match: match },
+      { $addFields: { commentsCount: { $size: { $ifNull: ["$comments", []] } }, score: { $meta: "textScore" } } },
+      { $sort: { score: -1, createdAt: -1 } },
+      { $limit: 50 },
+      { $lookup: { from: "users", localField: "author", foreignField: "_id", as: "author" } },
+      { $unwind: { path: "$author", preserveNullAndEmptyArrays: true } },
+      { $project: { title:1, slug:1, "author.username":1, likesCount:1, commentsCount:1, createdAt:1 } }
+    ];
+
+    let posts = [];
+    try {
+      posts = await postModel.aggregate(pipeline).allowDiskUse(true);
+    } catch (err) {
+      // Fallback to regex search
+      posts = await postModel.find({ status: "published", approvalStatus: "approved", $or: [ { title: { $regex: query, $options: "i" } }, { content: { $regex: query, $options: "i" } } ] }).select("title slug createdAt").limit(50).lean();
     }
 
-    const posts = await postModel.find({
-      status: "published",
-      approvalStatus: "approved",
-      $or: [
-        { title: { $regex: query, $options: "i" } },
-        { content: { $regex: query, $options: "i" } }
-      ]
-    })
-    .populate("author", "username")
-    .sort({ createdAt: -1 });
-
-    res.status(200).json({
-      count: posts.length,
-      posts
-    });
+    res.status(200).json({ count: posts.length, posts });
   } catch (error) {
     next(error);
   }
@@ -129,15 +121,8 @@ async function searchPosts(req, res, next) {
 async function getDrafts(req, res, next) {
   try {
     const userId = req.user.id;
-    const drafts = await postModel.find({
-       author: userId,
-       status: "draft"
-    }).sort({ createdAt: -1 });
-
-    res.status(200).json({
-       count: drafts.length,
-       drafts
-    });
+    const drafts = await postModel.find({ author: userId, status: "draft" }).sort({ createdAt: -1 }).lean();
+    res.status(200).json({ count: drafts.length, drafts });
   } catch (error) {
     next(error);
   }
