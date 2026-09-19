@@ -1,4 +1,12 @@
 const mongoose = require("mongoose");
+const dns = require("dns");
+
+// Use public DNS resolvers to avoid Node.js / Windows c-ares "querySrv ECONNREFUSED" issues with mongodb+srv
+try {
+    dns.setServers(["8.8.8.8", "1.1.1.1"]);
+} catch (dnsErr) {
+    console.warn("Could not set custom DNS servers:", dnsErr.message);
+}
 
 async function connectToDB() {
     const mongoUri = process.env.MONGO_URI;
